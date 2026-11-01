@@ -33,12 +33,14 @@ serde_json = { version = "1.0", optional = true }
 mockall = "0.14.0"
 
 [dev-dependencies]
-# Existing cancellation contracts run futures on a multithreaded runtime.
-# Keep this test capability out of the production client's feature requirements.
-tokio = { workspace = true, features = ["rt-multi-thread"] }
 iroh-h3-axum = { path = "../iroh-h3-axum" }
 axum = { version = "0.8.6", features = ["json"], default-features = false }
 wasm-bindgen-test = "0.3.58"
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+# Existing cancellation contracts run futures on a multithreaded runtime.
+# Keep this test capability out of the production client's feature requirements.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [features]
 default = []
