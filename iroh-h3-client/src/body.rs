@@ -71,6 +71,14 @@ impl Body {
         }
     }
 
+    /// Clone fixed bytes for an explicitly replayable request. Streams are never buffered.
+    pub(crate) fn try_clone(&self) -> Option<Self> {
+        match &self.inner {
+            Inner::Bytes(bytes) => Some(Self::bytes(bytes.clone())),
+            _ => None,
+        }
+    }
+
     /// Take the body, replacing it with an empty body.
     pub fn take(&mut self) -> Self {
         if let Inner::Bytes(bytes) = &self.inner {

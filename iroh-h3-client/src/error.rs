@@ -109,6 +109,14 @@ pub enum ResponseValidationError {
 /// Transport-level errors (connection or stream issues).
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
+    /// The transport-owned QUIC + H3 setup budget expired.
+    #[error("Connection setup timed out")]
+    SetupTimeout,
+
+    /// The local Endpoint was explicitly closed; old handles cannot reconnect.
+    #[error("Local endpoint is closed")]
+    EndpointClosed,
+
     /// Failed to connect to the remote peer.
     #[error("Connect failed: {0}")]
     Connect(#[from] ConnectError),

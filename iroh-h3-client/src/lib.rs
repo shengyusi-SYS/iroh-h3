@@ -42,6 +42,9 @@ use iroh::Endpoint;
 pub use crate::body::Body;
 pub use crate::cancel::{CancellableBytesStream, PendingRequest, RequestCancelHandle};
 use crate::connection_manager::ConnectionManager;
+pub use crate::connection_manager::{
+    ConnectionManager as IrohH3Transport, ConnectionSnapshot, ConnectionState,
+};
 use crate::error::Error;
 use crate::middleware::{Middleware, Pipeline, Service};
 use crate::request::RequestBuilder;
@@ -130,6 +133,31 @@ impl IrohH3Client {
         Self {
             inner: Arc::new(inner),
         }
+    }
+
+    /// Wrap a shared transport without allocating a new connection cache.
+    pub fn from_transport(transport: IrohH3Transport) -> Self {
+        let service = Pipeline::new(transport.clone());
+        Self {
+            inner: Arc::new(ClientInner { service, transport }),
+        }
+    }
+
+    /// Wrap a shared transport with this client's own middleware pipeline.
+    /// Cancellable requests continue to bypass middleware.
+    pub fn from_transport_with_middleware(
+        transport: IrohH3Transport,
+        middleware: impl Middleware + 'static,
+    ) -> Self {
+        let service = Pipeline::with_middleware(middleware, transport.clone());
+        Self {
+            inner: Arc::new(ClientInner { service, transport }),
+        }
+    }
+
+    /// Clone this client's transport owner, sharing the same sender cache.
+    pub fn transport(&self) -> IrohH3Transport {
+        self.inner.transport.clone()
     }
 
     /// Creates a new `IrohH3Client` with a middleware layer applied to regular requests.

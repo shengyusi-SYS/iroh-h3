@@ -19,7 +19,7 @@ http = "1.3"
 http-body = "1.0"
 http-body-util = "0.1.3"
 thiserror = "2.0"
-tokio = { version = "1.48", features = ["sync"] }
+tokio = { workspace = true, features = ["sync"] }
 dashmap = "6.1"
 tracing = "0.1.41"
 cookie = { version = "0.18.1", features = ["percent-encode"] }
@@ -33,6 +33,9 @@ serde_json = { version = "1.0", optional = true }
 mockall = "0.14.0"
 
 [dev-dependencies]
+# Existing cancellation contracts run futures on a multithreaded runtime.
+# Keep this test capability out of the production client's feature requirements.
+tokio = { workspace = true, features = ["rt-multi-thread"] }
 iroh-h3-axum = { path = "../iroh-h3-axum" }
 axum = { version = "0.8.6", features = ["json"], default-features = false }
 wasm-bindgen-test = "0.3.58"

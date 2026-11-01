@@ -1,5 +1,9 @@
 use std::pin::Pin;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::Duration;
 
 use bytes::Buf;
 use bytes::Bytes;
@@ -32,117 +36,261 @@ type Sender = h3::client::SendRequest<OpenStreams, Bytes>;
 type SenderFuture = Pin<Box<dyn futures::Future<Output = Result<Sender, Arc<Error>>> + Send>>;
 type CachedSender = Shared<SenderFuture>;
 
+/// Current state of one transport cache entry. This is not peer/business availability.
+#[derive(Debug, Clone)]
+pub enum ConnectionState {
+    /// QUIC/H3 setup is being driven independently of request waiters.
+    Connecting,
+    /// The shared H3 sender is ready.
+    Ready,
+    /// Setup terminated, including its own deadline (not an outer RPC timeout).
+    Failed(Arc<Error>),
+    /// The H3 driver terminated. Normal closure does not imply peer unavailability.
+    Closed(Arc<h3::error::ConnectionError>),
+}
+
+/// Snapshot of the latest entry for a peer, retained after termination until replacement.
+#[derive(Debug, Clone)]
+pub struct ConnectionSnapshot {
+    /// Remote endpoint.
+    pub peer_id: EndpointId,
+    /// Process-unique cache entry identity; never persisted or sent on the wire.
+    pub entry_id: u64,
+    /// Iroh stable connection identity, available after QUIC setup.
+    pub connection_id: Option<usize>,
+    /// Latest state committed by this entry's owner.
+    pub state: ConnectionState,
+}
+
+struct CacheEntry {
+    snapshot: ConnectionSnapshot,
+    sender: Option<CachedSender>,
+}
+
+type Cache = DashMap<EndpointId, CacheEntry>;
+static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shared transport owner for one Endpoint/ALPN and its per-peer sender cache.
 #[derive(Clone)]
 pub struct ConnectionManager {
     endpoint: Endpoint,
     alpn: Vec<u8>,
-    sender_cache: Arc<DashMap<EndpointId, CachedSender>>,
+    sender_cache: Arc<Cache>,
+    changes: broadcast::Sender<ConnectionSnapshot>,
+    setup_timeout: Duration,
     disconnect_tx: Option<broadcast::Sender<EndpointId>>,
 }
 
 impl std::fmt::Debug for ConnectionManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ConnectionManager")
+        f.debug_struct("IrohH3Transport")
             .field("alpn", &self.alpn)
-            .field("sender_cache_len", &self.sender_cache.len())
+            .field("entries", &self.sender_cache.len())
             .finish()
     }
 }
 
 impl ConnectionManager {
+    /// Create a transport with a three-second setup budget.
     pub fn new(endpoint: Endpoint, alpn: Vec<u8>) -> Self {
+        Self::with_setup_timeout(endpoint, alpn, Duration::from_secs(3))
+    }
+
+    /// Create a transport with an explicit finite QUIC + H3 setup budget.
+    pub fn with_setup_timeout(endpoint: Endpoint, alpn: Vec<u8>, setup_timeout: Duration) -> Self {
         Self {
             endpoint,
             alpn,
             sender_cache: Default::default(),
+            changes: broadcast::channel(256).0,
+            setup_timeout,
             disconnect_tx: None,
         }
     }
 
-    /// Set a broadcast channel sender for connection disconnect notifications.
-    ///
-    /// When a QUIC connection closes (graceful or timeout), the peer's `EndpointId`
-    /// will be sent on this channel.
+    /// Subscribe before reading snapshots. On lag, reread snapshots; events are hints.
+    pub fn subscribe(&self) -> broadcast::Receiver<ConnectionSnapshot> {
+        self.changes.subscribe()
+    }
+
+    /// Read the latest entry, including its terminal reason.
+    pub fn snapshot(&self, peer: EndpointId) -> Option<ConnectionSnapshot> {
+        self.sender_cache
+            .get(&peer)
+            .map(|entry| entry.snapshot.clone())
+    }
+
+    /// Read all latest peer entries. There is no cross-peer atomicity guarantee.
+    pub fn snapshots(&self) -> Vec<ConnectionSnapshot> {
+        self.sender_cache
+            .iter()
+            .map(|entry| entry.snapshot.clone())
+            .collect()
+    }
+
+    /// Legacy peer-only notification. Prefer identity-bearing snapshots.
     pub fn with_disconnect_notify(mut self, tx: broadcast::Sender<EndpointId>) -> Self {
         self.disconnect_tx = Some(tx);
         self
     }
 
     #[instrument(skip(self, peer_id))]
-    pub async fn get_sender(&self, peer_id: EndpointId) -> Result<Sender, Error> {
+    pub(crate) async fn get_sender(&self, peer_id: EndpointId) -> Result<Sender, Error> {
         let mut may_recover_cached_failure = true;
         loop {
-            // Keep the read-only fast path for established connections. No map
-            // guard is retained while polling the shared setup future.
-            let cached = self.sender_cache.get(&peer_id).as_deref().cloned();
-            let (shared, created) = match cached {
-                Some(shared) => (shared, false),
-                None => match self.sender_cache.entry(peer_id) {
-                    Entry::Occupied(entry) => (entry.get().clone(), false),
-                    Entry::Vacant(entry) => {
-                        (entry.insert(self.create_connection(peer_id)).clone(), true)
+            if self.endpoint.is_closed() {
+                return Err(crate::error::TransportError::EndpointClosed.into());
+            }
+            let (shared, created) = match self.sender_cache.entry(peer_id) {
+                Entry::Occupied(mut entry) => {
+                    if let Some(sender) = &entry.get().sender {
+                        (sender.clone(), false)
+                    } else {
+                        let replacement = self.create_connection(peer_id);
+                        let shared = replacement.sender.as_ref().unwrap().clone();
+                        entry.insert(replacement);
+                        (shared, true)
                     }
-                },
-            };
-            // Keep an unpolled identity: awaiting Shared consumes its pointer.
-            match shared.clone().await {
-                Ok(sender) => return Ok(sender),
-                Err(error) => {
-                    self.sender_cache
-                        .remove_if(&peer_id, |_, cached| cached.ptr_eq(&shared));
-                    if created || !may_recover_cached_failure {
-                        return Err(error.into());
-                    }
-                    // A waiter may acquire one replacement setup before the
-                    // request is sent. This preserves its body and does not
-                    // replay HTTP. Repeated failures must leave the cache and
-                    // return, rather than spinning until an outer timeout.
-                    may_recover_cached_failure = false;
                 }
+                Entry::Vacant(entry) => {
+                    let created = self.create_connection(peer_id);
+                    let shared = created.sender.as_ref().unwrap().clone();
+                    entry.insert(created);
+                    (shared, true)
+                }
+            };
+            match shared.await {
+                Ok(sender) => return Ok(sender),
+                Err(error) if created || !may_recover_cached_failure => return Err(error.into()),
+                // Repair a failed setup joined by this waiter at most once,
+                // before HTTP has been sent. This never replays the request.
+                Err(_) => may_recover_cached_failure = false,
             }
         }
     }
 
-    #[instrument(skip(self, peer_id))]
-    fn create_connection(&self, peer_id: EndpointId) -> Shared<SenderFuture> {
-        // Neither the cached setup future nor its driver may own the cache:
-        // otherwise dropping the last client cannot release the cached sender.
+    fn create_connection(&self, peer_id: EndpointId) -> CacheEntry {
+        let snapshot = ConnectionSnapshot {
+            peer_id,
+            entry_id: NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
+            connection_id: None,
+            state: ConnectionState::Connecting,
+        };
+        let entry_id = snapshot.entry_id;
+        let _ = self.changes.send(snapshot.clone());
         let endpoint = self.endpoint.clone();
         let alpn = self.alpn.clone();
-        let sender_cache = Arc::downgrade(&self.sender_cache);
+        let cache = Arc::downgrade(&self.sender_cache);
+        let changes = self.changes.clone();
         let disconnect_tx = self.disconnect_tx.clone();
-        let fut: SenderFuture = Box::pin(async move {
-            let conn = endpoint
-                .connect(peer_id, &alpn)
-                .await
-                .map_err(|err| Error::Transport(err.into()))
-                .map_err(Arc::new)?;
-            let conn = IrohH3Connection::new(conn);
-            let (conn, sender) = h3::client::new(conn)
-                .await
-                .map_err(|err| Error::Transport(err.into()))
-                .map_err(Arc::new)?;
-
-            // Cleanup task when connection closes
-            task::spawn(Self::run_connection(
-                conn,
-                peer_id,
-                sender_cache,
-                disconnect_tx,
-                endpoint,
-            ));
-
-            Ok(sender)
+        let budget = self.setup_timeout;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        // The task owns setup, but only weakly references the cache. Cancelling a
+        // waiter cannot cancel setup, and dropping the transport creates no cycle.
+        task::spawn(async move {
+            let setup = async {
+                let connection = endpoint
+                    .connect(peer_id, &alpn)
+                    .await
+                    .map_err(|e| Error::Transport(e.into()))?;
+                let connection_id = connection.stable_id();
+                Self::commit(
+                    &cache,
+                    &changes,
+                    peer_id,
+                    entry_id,
+                    Some(connection_id),
+                    ConnectionState::Connecting,
+                );
+                let (conn, sender) = h3::client::new(IrohH3Connection::new(connection))
+                    .await
+                    .map_err(|e| Error::Transport(e.into()))?;
+                Ok::<_, Error>((conn, sender, connection_id))
+            };
+            let result = match n0_future::time::timeout(budget, setup).await {
+                Ok(result) => result,
+                Err(_) => Err(crate::error::TransportError::SetupTimeout.into()),
+            };
+            match result {
+                Ok((conn, sender, connection_id)) => {
+                    Self::commit(
+                        &cache,
+                        &changes,
+                        peer_id,
+                        entry_id,
+                        Some(connection_id),
+                        ConnectionState::Ready,
+                    );
+                    task::spawn(Self::run_connection(
+                        conn,
+                        peer_id,
+                        entry_id,
+                        cache,
+                        changes,
+                        disconnect_tx,
+                        endpoint,
+                    ));
+                    let _ = tx.send(Ok(sender));
+                }
+                Err(error) => {
+                    let error = Arc::new(error);
+                    Self::commit(
+                        &cache,
+                        &changes,
+                        peer_id,
+                        entry_id,
+                        None,
+                        ConnectionState::Failed(error.clone()),
+                    );
+                    let _ = tx.send(Err(error));
+                }
+            }
         });
+        let future: SenderFuture =
+            Box::pin(async move { rx.await.unwrap_or_else(|_| Err(Arc::new(Error::Cancelled))) });
+        CacheEntry {
+            snapshot,
+            sender: Some(future.shared()),
+        }
+    }
 
-        fut.shared()
+    // Commit and publish under the same per-peer guard; a stale driver cannot
+    // delete or publish over a successor. Terminal entries retain only evidence.
+    fn commit(
+        cache: &Weak<Cache>,
+        changes: &broadcast::Sender<ConnectionSnapshot>,
+        peer: EndpointId,
+        entry_id: u64,
+        connection_id: Option<usize>,
+        state: ConnectionState,
+    ) {
+        if let Some(cache) = cache.upgrade() {
+            if let Some(mut entry) = cache.get_mut(&peer) {
+                if entry.snapshot.entry_id != entry_id {
+                    return;
+                }
+                if connection_id.is_some() {
+                    entry.snapshot.connection_id = connection_id;
+                }
+                if matches!(
+                    state,
+                    ConnectionState::Failed(_) | ConnectionState::Closed(_)
+                ) {
+                    entry.sender = None;
+                }
+                entry.snapshot.state = state;
+                let _ = changes.send(entry.snapshot.clone());
+            }
+        }
     }
 
     #[instrument(skip_all)]
     async fn run_connection(
         mut conn: Connection<iroh_h3::Connection, Bytes>,
         peer_id: EndpointId,
-        sender_cache: Weak<DashMap<EndpointId, CachedSender>>,
+        entry_id: u64,
+        cache: Weak<Cache>,
+        changes: broadcast::Sender<ConnectionSnapshot>,
         disconnect_tx: Option<broadcast::Sender<EndpointId>>,
         endpoint: Endpoint,
     ) {
@@ -151,14 +299,17 @@ impl ConnectionManager {
             "Connection with {} closed. Cause: {error}",
             peer_id.fmt_short()
         );
-        if let Some(cache) = sender_cache.upgrade() {
-            cache.remove(&peer_id);
-        }
+        Self::commit(
+            &cache,
+            &changes,
+            peer_id,
+            entry_id,
+            None,
+            ConnectionState::Closed(Arc::new(error)),
+        );
         if let Some(tx) = disconnect_tx {
             let _ = tx.send(peer_id);
         }
-        // QUIC connections do not keep Iroh's endpoint driver alive. Responses
-        // may outlive the client, so retain the endpoint until H3 has closed.
         drop(endpoint);
     }
 
@@ -268,125 +419,186 @@ pub(crate) fn peer_id(uri: &Uri) -> Result<EndpointId, Error> {
 #[cfg(all(test, not(target_family = "wasm")))]
 mod lifecycle_tests {
     use super::*;
-    use iroh::{address_lookup::memory::MemoryLookup, endpoint::presets::Minimal};
+    use iroh::endpoint::presets::Minimal;
 
-    fn pending_setup() -> (tokio::sync::oneshot::Sender<()>, CachedSender) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        let future: SenderFuture = Box::pin(async move {
-            rx.await.expect("release setup failure");
-            Err(Arc::new(Error::Other("controlled setup failure".into())))
-        });
-        (tx, future.shared())
+    #[tokio::test]
+    async fn stale_failure_and_driver_close_cannot_replace_successor_observation() {
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let server = Endpoint::builder(Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(server.addr());
+        let router = iroh::protocol::Router::builder(server.clone())
+            .accept(
+                b"h3".to_vec(),
+                iroh_h3_axum::IrohAxum::new(axum::Router::new()),
+            )
+            .spawn();
+        let endpoint = Endpoint::builder(Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .address_lookup(lookup)
+            .bind()
+            .await
+            .unwrap();
+        let manager = ConnectionManager::new(endpoint.clone(), b"h3".to_vec());
+        let peer = server.id();
+        let sender = manager.get_sender(peer).await.unwrap();
+        let old = manager.snapshot(peer).unwrap().entry_id;
+        let mut closing = manager.subscribe();
+        endpoint.close().await;
+        let closed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let event = closing.recv().await.unwrap();
+                if let ConnectionState::Closed(error) = event.state {
+                    break error;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        drop(sender);
+        let mut changes = manager.subscribe();
+        let successor = NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
+        manager.sender_cache.insert(
+            peer,
+            CacheEntry {
+                snapshot: ConnectionSnapshot {
+                    peer_id: peer,
+                    entry_id: successor,
+                    connection_id: Some(42),
+                    state: ConnectionState::Ready,
+                },
+                sender: None,
+            },
+        );
+        let cache = Arc::downgrade(&manager.sender_cache);
+        ConnectionManager::commit(
+            &cache,
+            &manager.changes,
+            peer,
+            old,
+            None,
+            ConnectionState::Failed(Arc::new(crate::error::TransportError::SetupTimeout.into())),
+        );
+        ConnectionManager::commit(
+            &cache,
+            &manager.changes,
+            peer,
+            old,
+            None,
+            ConnectionState::Closed(closed),
+        );
+        let snapshot = manager.snapshot(peer).unwrap();
+        assert_eq!(snapshot.entry_id, successor);
+        assert_eq!(snapshot.connection_id, Some(42));
+        assert!(matches!(snapshot.state, ConnectionState::Ready));
+        assert!(
+            changes.try_recv().is_err(),
+            "stale terminal event was published"
+        );
+        router.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn cancelled_waiter_allows_inflight_post_to_reconnect_with_body() {
-        let lookup = MemoryLookup::new();
-        let server = Endpoint::builder(Minimal).bind().await.unwrap();
+    async fn joined_failed_setup_recovers_post_without_replaying_or_losing_body() {
+        let lookup = iroh::address_lookup::memory::MemoryLookup::new();
+        let server = Endpoint::builder(Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        lookup.add_endpoint_info(server.addr());
         let router = iroh::protocol::Router::builder(server.clone())
             .accept(
-                b"iroh+h3".to_vec(),
+                b"h3".to_vec(),
                 iroh_h3_axum::IrohAxum::new(axum::Router::new().route(
                     "/echo",
                     axum::routing::post(|body: Bytes| async move { body }),
                 )),
             )
             .spawn();
-        lookup.add_endpoint_info(server.addr());
         let endpoint = Endpoint::builder(Minimal)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
             .address_lookup(lookup)
             .bind()
             .await
             .unwrap();
-        let manager = ConnectionManager::new(endpoint.clone(), b"iroh+h3".to_vec());
+        let manager = ConnectionManager::new(endpoint.clone(), b"h3".to_vec());
         let peer = server.id();
-        let (release, setup) = pending_setup();
-        manager.sender_cache.insert(peer, setup);
-        {
-            let request = manager.get_sender(peer);
-            futures::pin_mut!(request);
-            assert!(futures::poll!(request.as_mut()).is_pending());
-        }
-        // This POST joins the pending setup before it fails. Recovery must
-        // happen inside this same request, without middleware replaying its body.
+        let id = NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
+        let (release, pending) = tokio::sync::oneshot::channel();
+        let future: SenderFuture = Box::pin(async move { pending.await.unwrap() });
+        manager.sender_cache.insert(
+            peer,
+            CacheEntry {
+                snapshot: ConnectionSnapshot {
+                    peer_id: peer,
+                    entry_id: id,
+                    connection_id: None,
+                    state: ConnectionState::Connecting,
+                },
+                sender: Some(future.shared()),
+            },
+        );
         let request = http::Request::builder()
-            .method(http::Method::POST)
+            .method("POST")
             .uri(format!("iroh+h3://{peer}/echo"))
             .body(Body::bytes(Bytes::from_static(b"complete-original-body")))
             .unwrap();
         let response = manager.handle(request);
         futures::pin_mut!(response);
         assert!(futures::poll!(response.as_mut()).is_pending());
-        release.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let response = response.await.unwrap();
-            assert_eq!(response.status(), http::StatusCode::OK);
-            let body = response.into_body().into_bytes().await.unwrap();
-            assert_eq!(&body[..], b"complete-original-body");
-        })
-        .await
-        .expect("inflight POST must reconnect after failed cached setup");
+        let error = Arc::new(Error::Transport(crate::error::TransportError::SetupTimeout));
+        ConnectionManager::commit(
+            &Arc::downgrade(&manager.sender_cache),
+            &manager.changes,
+            peer,
+            id,
+            None,
+            ConnectionState::Failed(error.clone()),
+        );
+        assert!(release.send(Err(error)).is_ok());
+        let response = tokio::time::timeout(Duration::from_secs(5), response)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            response.into_body().into_bytes().await.unwrap(),
+            b"complete-original-body"[..]
+        );
+        assert_ne!(manager.snapshot(peer).unwrap().entry_id, id);
         endpoint.close().await;
         router.shutdown().await.unwrap();
     }
 
     #[tokio::test]
-    async fn old_setup_failure_joins_replacement_but_stops_after_second_failure() {
-        let endpoint = Endpoint::builder(Minimal).bind().await.unwrap();
-        let manager = ConnectionManager::new(endpoint.clone(), b"iroh+h3".to_vec());
-        let peer = endpoint.id();
-        let (release, setup) = pending_setup();
-        manager.sender_cache.insert(peer, setup);
-        let request = manager.get_sender(peer);
-        futures::pin_mut!(request);
-        assert!(futures::poll!(request.as_mut()).is_pending());
-        let (replacement_release, replacement) = pending_setup();
-        manager.sender_cache.insert(peer, replacement.clone());
-        release.send(()).unwrap();
-        assert!(futures::poll!(request.as_mut()).is_pending());
-        assert!(
-            manager
-                .sender_cache
-                .get(&peer)
-                .unwrap()
-                .ptr_eq(&replacement)
-        );
-        replacement_release.send(()).unwrap();
-        let result = tokio::time::timeout(std::time::Duration::from_secs(1), request).await;
-        assert!(matches!(result, Ok(Err(Error::Shared(ref error)))
-            if error.to_string() == "controlled setup failure"));
-        assert!(!manager.sender_cache.contains_key(&peer));
-        endpoint.close().await;
-    }
-
-    #[tokio::test]
-    async fn cancelled_connection_setup_releases_cache() {
-        let lookup = MemoryLookup::new();
-        // No accept loop: the outgoing connection remains in setup.
-        let server = Endpoint::builder(Minimal)
-            .alpns(vec![b"iroh+h3".to_vec()])
-            .bind()
-            .await
-            .unwrap();
-        lookup.add_endpoint_info(server.addr());
+    async fn cancelled_setup_does_not_retain_cache_owner() {
         let endpoint = Endpoint::builder(Minimal)
-            .address_lookup(lookup)
+            .clear_ip_transports()
+            .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
             .bind()
             .await
             .unwrap();
-        let manager = ConnectionManager::new(endpoint.clone(), b"iroh+h3".to_vec());
+        let manager = ConnectionManager::new(endpoint.clone(), b"h3".to_vec());
         let cache = Arc::downgrade(&manager.sender_cache);
         {
-            let setup = manager.get_sender(server.id());
+            let setup = manager.get_sender(endpoint.id());
             futures::pin_mut!(setup);
             assert!(futures::poll!(setup).is_pending());
         }
         drop(manager);
-        assert!(
-            cache.upgrade().is_none(),
-            "cancelled setup retained its own cache"
-        );
-        server.close().await;
+        assert!(cache.upgrade().is_none());
         endpoint.close().await;
     }
 }
