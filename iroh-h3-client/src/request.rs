@@ -39,6 +39,17 @@ pub struct RequestBuilder<C: Service> {
 }
 
 impl<C: Service> RequestBuilder<C> {
+    /// Observe the connection selected by this request, before its headers and body are sent.
+    /// Middleware that retries a request can select another connection on the next attempt.
+    pub fn on_connection(
+        self,
+        observer: impl Fn(crate::RequestConnection) + Send + Sync + 'static,
+    ) -> Self {
+        self.extension(crate::connection_manager::ConnectionObserver(
+            std::sync::Arc::new(observer),
+        ))
+    }
+
     /// Adds an extension to the request.
     #[inline]
     pub fn extension<T>(mut self, extension: T) -> Self

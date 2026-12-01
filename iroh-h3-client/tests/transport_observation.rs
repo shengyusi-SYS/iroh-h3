@@ -19,6 +19,7 @@ use iroh_h3_client::{
     },
 };
 use std::{
+    sync::atomic::{AtomicBool, Ordering},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -78,7 +79,10 @@ async fn wrappers_share_connection_close_reconnect_and_endpoint_fences_old_handl
         .accept(
             ALPN,
             ObservedServer {
-                inner: IrohAxum::new(Router::new().route("/", get(|| async { "ok" }))),
+                inner: IrohAxum::new(
+                    Router::new()
+                        .route("/", get(|| async { "ok" }).post(|_: Bytes| async { "ok" })),
+                ),
                 accepted,
             },
         )
@@ -87,10 +91,31 @@ async fn wrappers_share_connection_close_reconnect_and_endpoint_fences_old_handl
     let mut changes = transport.subscribe();
     assert!(transport.snapshot(server.id()).is_none());
     let first = IrohH3Client::from_transport(transport.clone());
-    let second =
-        IrohH3Client::from_transport_with_middleware(transport.clone(), RetryFailures::new(1, 0));
+    let second = IrohH3Client::from_transport_with_middleware(
+        transport.clone(),
+        (
+            RetryFailures::new(1, 0),
+            FailFirstResponse(AtomicBool::new(true)),
+        ),
+    );
     let uri = format!("iroh+h3://{}/", server.id());
-    let (a, b) = tokio::join!(first.get(&uri).send(), second.get(&uri).send());
+    let (bound_tx, mut bound_rx) = mpsc::unbounded_channel();
+    let first_observer = bound_tx.clone();
+    let a = second
+        .get(&uri)
+        .extension(ReplayableRead)
+        .on_connection(move |id| {
+            first_observer.send(id).unwrap();
+        });
+    let second_observer = bound_tx.clone();
+    let b = first
+        .get(&uri)
+        .on_connection(move |id| {
+            second_observer.send(id).unwrap();
+        })
+        .send_cancellable()
+        .unwrap();
+    let (a, b) = tokio::join!(a.send(), b);
     assert_eq!(a.unwrap().text().await.unwrap(), "ok");
     assert_eq!(b.unwrap().text().await.unwrap(), "ok");
     let ready = wait_state(&mut changes, |s| matches!(s, ConnectionState::Ready)).await;
@@ -99,6 +124,41 @@ async fn wrappers_share_connection_close_reconnect_and_endpoint_fences_old_handl
         transport.snapshot(server.id()).unwrap().entry_id,
         ready.entry_id
     );
+    let original = bound_rx.try_recv().unwrap();
+    assert_eq!(original, bound_rx.try_recv().unwrap());
+    assert_eq!(
+        original,
+        bound_rx.try_recv().unwrap(),
+        "retry must observe its selected sender"
+    );
+    assert_eq!(original.peer_id, server.id());
+    assert_eq!(original.entry_id, ready.entry_id);
+    assert_eq!(Some(original.connection_id), ready.connection_id);
+    // A streaming sender can use the binding while the body is still pending.
+    let (selected_tx, mut selected_rx) = mpsc::unbounded_channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let frames = futures::stream::once(async move {
+        released.await.unwrap();
+        Ok::<_, Error>(http_body::Frame::data(Bytes::from_static(b"audio")))
+    });
+    use http_body_util::{BodyExt, StreamBody};
+    let post = first
+        .post(&uri)
+        .on_connection(move |binding| {
+            selected_tx.send(binding).unwrap();
+        })
+        .body(Body::from(StreamBody::new(frames).boxed()))
+        .unwrap()
+        .send();
+    let observe = async {
+        let selected = tokio::time::timeout(Duration::from_secs(5), selected_rx.recv())
+            .await
+            .unwrap();
+        assert_eq!(selected, Some(original));
+        release.send(()).unwrap();
+    };
+    let (response, ()) = tokio::join!(post, observe);
+    assert_eq!(response.unwrap().text().await.unwrap(), "ok");
     let connection = connections.recv().await.unwrap();
     assert!(
         connections.try_recv().is_err(),
@@ -113,12 +173,25 @@ async fn wrappers_share_connection_close_reconnect_and_endpoint_fences_old_handl
         ConnectionState::Closed(_)
     ));
     assert_eq!(
-        second.get(&uri).send().await.unwrap().text().await.unwrap(),
+        second
+            .get(&uri)
+            .on_connection(move |id| {
+                bound_tx.send(id).unwrap();
+            })
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap(),
         "ok"
     );
     let successor = wait_state(&mut changes, |s| matches!(s, ConnectionState::Ready)).await;
     assert_ne!(successor.entry_id, ready.entry_id);
     assert_ne!(successor.connection_id, ready.connection_id);
+    let next = bound_rx.try_recv().unwrap();
+    assert_eq!(next.entry_id, successor.entry_id);
+    assert_eq!(Some(next.connection_id), successor.connection_id);
     endpoint.close().await;
     assert!(matches!(
         first.get(&uri).send().await,
@@ -265,6 +338,22 @@ async fn cancelling_one_setup_waiter_does_not_cancel_shared_setup() {
 
 struct FailsOnce {
     bodies: Arc<Mutex<Vec<Bytes>>>,
+}
+
+/// Fail one selected sender after the real transport handles its request.
+struct FailFirstResponse(AtomicBool);
+impl Middleware for FailFirstResponse {
+    async fn handle(
+        &self,
+        request: http::Request<Body>,
+        next: &impl Service,
+    ) -> Result<http::Response<Body>, Error> {
+        let response = next.handle(request).await?;
+        if self.0.swap(false, Ordering::Relaxed) {
+            return Err(TransportError::SetupTimeout.into());
+        }
+        Ok(response)
+    }
 }
 impl Service for FailsOnce {
     async fn handle(&self, request: http::Request<Body>) -> Result<http::Response<Body>, Error> {

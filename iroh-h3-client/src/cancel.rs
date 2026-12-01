@@ -258,7 +258,9 @@ async fn get_sender_owned(
     request: http::Request<()>,
     body: Bytes,
 ) -> (http::Request<()>, Bytes, Result<H3Sender, Error>) {
-    let result = connection_manager.get_sender(peer_id).await;
+    let result = connection_manager
+        .get_sender(peer_id, request.extensions().get())
+        .await;
     (request, body, result)
 }
 

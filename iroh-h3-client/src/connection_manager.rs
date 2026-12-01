@@ -33,7 +33,8 @@ use crate::middleware::Service;
 use crate::response::IrohH3ResponseBody;
 
 type Sender = h3::client::SendRequest<OpenStreams, Bytes>;
-type SenderFuture = Pin<Box<dyn futures::Future<Output = Result<Sender, Arc<Error>>> + Send>>;
+type SenderFuture =
+    Pin<Box<dyn futures::Future<Output = Result<(Sender, RequestConnection), Arc<Error>>> + Send>>;
 type CachedSender = Shared<SenderFuture>;
 
 /// Current state of one transport cache entry. This is not peer/business availability.
@@ -48,6 +49,20 @@ pub enum ConnectionState {
     /// The H3 driver terminated. Normal closure does not imply peer unavailability.
     Closed(Arc<h3::error::ConnectionError>),
 }
+
+/// Local identity of the connection selected for one HTTP request attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RequestConnection {
+    /// Remote endpoint.
+    pub peer_id: EndpointId,
+    /// Process-unique transport cache entry.
+    pub entry_id: u64,
+    /// Iroh stable identity of the selected connection.
+    pub connection_id: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionObserver(pub(crate) Arc<dyn Fn(RequestConnection) + Send + Sync>);
 
 /// Snapshot of the latest entry for a peer, retained after termination until replacement.
 #[derive(Debug, Clone)]
@@ -134,8 +149,12 @@ impl ConnectionManager {
         self
     }
 
-    #[instrument(skip(self, peer_id))]
-    pub(crate) async fn get_sender(&self, peer_id: EndpointId) -> Result<Sender, Error> {
+    #[instrument(skip(self, peer_id, observer))]
+    pub(crate) async fn get_sender(
+        &self,
+        peer_id: EndpointId,
+        observer: Option<&ConnectionObserver>,
+    ) -> Result<Sender, Error> {
         let mut may_recover_cached_failure = true;
         loop {
             if self.endpoint.is_closed() {
@@ -160,7 +179,12 @@ impl ConnectionManager {
                 }
             };
             match shared.await {
-                Ok(sender) => return Ok(sender),
+                Ok((sender, connection)) => {
+                    if let Some(observer) = observer {
+                        (observer.0)(connection);
+                    }
+                    return Ok(sender);
+                }
                 Err(error) if created || !may_recover_cached_failure => return Err(error.into()),
                 // Repair a failed setup joined by this waiter at most once,
                 // before HTTP has been sent. This never replays the request.
@@ -230,7 +254,14 @@ impl ConnectionManager {
                         disconnect_tx,
                         endpoint,
                     ));
-                    let _ = tx.send(Ok(sender));
+                    let _ = tx.send(Ok((
+                        sender,
+                        RequestConnection {
+                            peer_id,
+                            entry_id,
+                            connection_id,
+                        },
+                    )));
                 }
                 Err(error) => {
                     let error = Arc::new(error);
@@ -368,7 +399,7 @@ impl Service for ConnectionManager {
     #[instrument(skip(self, request))]
     async fn handle(&self, mut request: http::Request<Body>) -> Result<Response<Body>, Error> {
         let peer_id = peer_id(request.uri())?;
-        let mut sender = self.get_sender(peer_id).await?;
+        let mut sender = self.get_sender(peer_id, request.extensions().get()).await?;
 
         *request.version_mut() = Version::HTTP_3;
 
@@ -448,7 +479,7 @@ mod lifecycle_tests {
             .unwrap();
         let manager = ConnectionManager::new(endpoint.clone(), b"h3".to_vec());
         let peer = server.id();
-        let sender = manager.get_sender(peer).await.unwrap();
+        let sender = manager.get_sender(peer, None).await.unwrap();
         let old = manager.snapshot(peer).unwrap().entry_id;
         let mut closing = manager.subscribe();
         endpoint.close().await;
@@ -593,7 +624,7 @@ mod lifecycle_tests {
         let manager = ConnectionManager::new(endpoint.clone(), b"h3".to_vec());
         let cache = Arc::downgrade(&manager.sender_cache);
         {
-            let setup = manager.get_sender(endpoint.id());
+            let setup = manager.get_sender(endpoint.id(), None);
             futures::pin_mut!(setup);
             assert!(futures::poll!(setup).is_pending());
         }

@@ -43,7 +43,7 @@ pub use crate::body::Body;
 pub use crate::cancel::{CancellableBytesStream, PendingRequest, RequestCancelHandle};
 use crate::connection_manager::ConnectionManager;
 pub use crate::connection_manager::{
-    ConnectionManager as IrohH3Transport, ConnectionSnapshot, ConnectionState,
+    ConnectionManager as IrohH3Transport, ConnectionSnapshot, ConnectionState, RequestConnection,
 };
 use crate::error::Error;
 use crate::middleware::{Middleware, Pipeline, Service};
